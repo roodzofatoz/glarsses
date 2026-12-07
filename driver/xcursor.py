@@ -183,6 +183,7 @@ class Helper:
                 log(str(err))
         self.enabled = True
         self.app_visible = True
+        self.hidden_since = None
         self.last_move = 0.0
         self.sent = None
         self.next_report = time.monotonic() + 10
@@ -237,14 +238,23 @@ class Helper:
                         d.hide_everywhere = True
                         log(f"{d.name}: the cursor is controlled by a window that isn't under "
                             f"the pointer (probably a pointer grab); hiding it on all windows")
-                    if d.hide_everywhere and now >= d.next_sweep:
-                        d.next_sweep = now + 0.5   # new windows appear, so repeat regularly
+                    if d.hide_everywhere:
+                        # the game's cursor is back (it changed it on its grab window): sweep
+                        # immediately. This runs as soon as X reports the change, so the real
+                        # cursor shows for at most a moment.
                         d.hide_on(d.all_windows())
                     self.save()
             elif state == "ours":
                 d.stubborn = 0
             elif state == "hidden":
-                self.app_visible = False
+                # only believe the app really hid its cursor if it stays hidden for a moment
+                # (brief transparent in-between states would make our arrow flicker)
+                if self.hidden_since is None:
+                    self.hidden_since = now
+                elif now - self.hidden_since > 0.3:
+                    self.app_visible = False
+            if state != "hidden":
+                self.hidden_since = None
         if moved:
             self.last_move = now
         state = (int(self.enabled and self.app_visible and now - self.last_move < HIDE_AFTER_IDLE),
