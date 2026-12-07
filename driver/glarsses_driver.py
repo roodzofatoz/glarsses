@@ -15,10 +15,6 @@ import hashlib, json, math, os, re, shutil, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fusion, imu, wl_reshade  # noqa: E402
-try:
-    import xcursor  # noqa: E402
-except OSError:      # no X libraries: virtual cursor unavailable
-    xcursor = None
 
 # GLARSSES_CONFIG_DIR lets tests use their own settings without touching the real ones
 CONFIG_DIR = os.environ.get("GLARSSES_CONFIG_DIR") or os.path.expanduser("~/.config/glarsses")
@@ -174,6 +170,50 @@ def angle_between(a, b):
     return 2 * math.degrees(math.acos(min(1.0, d)))
 
 
+class CursorHelper:
+    """Runs xcursor.py (hides gamescope's cursor) in its own process and reads its state.
+    A separate process because Xlib ends the whole process when an X server goes away."""
+
+    def __init__(self, envs):
+        import subprocess
+        self.proc = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "xcursor.py"),
+                                      json.dumps(envs), CURSOR_STATE],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=False)
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        self.buf = b""
+        self.visible = False
+        self.moving = False
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def poll(self):
+        try:
+            data = self.proc.stdout.read()
+        except (BlockingIOError, OSError, ValueError):
+            data = None
+        if data:
+            self.buf += data
+            *lines, self.buf = self.buf.split(b"\n")
+            if lines:
+                parts = lines[-1].split()
+                if len(parts) == 2:
+                    self.visible, self.moving = parts[0] == b"1", parts[1] == b"1"
+        if not self.alive():
+            self.visible = self.moving = False
+
+    def stop(self):
+        try:
+            self.proc.stdin.write(b"quit\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        try:
+            self.proc.wait(timeout=2)
+        except Exception:
+            self.proc.terminate()
+
+
 class BiasTracker:
     """Keeps the gyro bias (offset) accurate so the screen doesn't drift sideways.
 
@@ -275,6 +315,9 @@ class Driver:
         self.intro_disarm_at = None
         self.intro_anim_end = 0.0
         self.cursor = None
+        self.cursor_displays = []
+        self.cursor_retry_at = 0.0
+        self.cursor_check_at = 0.0
         self.last_cursor_sent = None
         self.stop_requested = False
         self.effect_slot = 0
@@ -448,13 +491,21 @@ class Driver:
     # ------------------------------------------------------ virtual cursor
     def update_cursor_thread(self):
         """Run the cursor helper while the effect is on and the option is enabled."""
-        want = bool(xcursor) and self.effect_on and self.rs is not None and self.config["virtual_cursor"]
-        if want and self.cursor is None:
+        want = self.effect_on and self.rs is not None and self.config["virtual_cursor"]
+        if want and self.cursor is not None and not self.cursor.alive():
+            self.cursor = None              # helper ended (e.g. an X server went away): restart
+        if want and self.cursor is not None and time.monotonic() >= self.cursor_check_at:
+            self.cursor_check_at = time.monotonic() + 5.0
+            envs = gamescope_x_envs(self.rs.path)
+            if sorted(e["DISPLAY"] for e in envs) != self.cursor_displays:
+                self.stop_cursor()          # a game started/stopped its own X display
+        if want and self.cursor is None and time.monotonic() >= self.cursor_retry_at:
             envs = gamescope_x_envs(self.rs.path)
             if envs:
-                self.cursor = xcursor.VirtualCursor(envs, CURSOR_STATE)
-                self.cursor.start()
-                log(f"virtual cursor on ({', '.join(e['DISPLAY'] for e in envs)})")
+                self.cursor_retry_at = time.monotonic() + 2.0
+                self.cursor = CursorHelper(envs)
+                self.cursor_displays = sorted(e["DISPLAY"] for e in envs)
+                log(f"virtual cursor on ({', '.join(self.cursor_displays)})")
         elif not want and self.cursor is not None:
             self.stop_cursor()
 
@@ -471,6 +522,8 @@ class Driver:
         if not self.rs or not self.effect_on:
             return
         c = self.cursor
+        if c is not None:
+            c.poll()
         value = (1.0 if c is not None and c.visible else 0.0, float(self.config["cursor_size"]))
         if value != self.last_cursor_sent or (c is not None and c.moving):
             self.rs.set_floats("xri_cursor", list(value))

@@ -1,21 +1,35 @@
-"""Hide gamescope's own mouse cursor while glARsses draws one on the virtual screen.
+#!/usr/bin/env python3
+"""glARsses cursor helper (runs as its own process, started by the driver).
 
-gamescope draws the cursor at its normal full-screen position, which doesn't line up with the
-moved/scaled virtual screen. gamescope skips drawing it when the current X cursor image is
-fully transparent, so this module gives the window under the pointer a transparent cursor
-(named "glarsses-hidden") and reports whether the app itself wants a visible cursor, so the
-effect only draws its arrow when there should be one.
+gamescope draws the mouse cursor at its normal full-screen position, which doesn't line up
+with the moved/scaled virtual screen, so the glARsses effect draws its own arrow where clicks
+land and this helper hides gamescope's cursor. gamescope skips drawing it when the current X
+cursor image is fully transparent, so the helper gives the windows under the pointer (from the
+top-level window down to the deepest child) a transparent cursor named "glarsses-hidden".
 
-Everything is undone by restore(); the touched windows are also saved to a file so a later
-start can repair them if the driver was killed.
+Games - Wine/Proton ones in particular - may set their cursor again at any time, so the helper
+listens for X "cursor changed" notifications and re-hides immediately.
+
+Runs in a separate process because Xlib ends the whole process when an X server goes away
+(e.g. leaving Gaming Mode); that must never take the driver down.
+
+Protocol: argv[1] = JSON list of {"DISPLAY","XAUTHORITY"}, argv[2] = repair file.
+stdin lines: "on" / "off" (hide or give the cursor back), "quit" or EOF.
+stdout lines: "<visible 0/1> <moving 0/1>" whenever either changes.
+stderr: log lines (they end up in the driver's journal).
 """
-import ctypes, ctypes.util, json, os, threading, time
+import ctypes, ctypes.util, json, os, select, signal, sys, time
 
 HIDDEN_NAME = b"glarsses-hidden"
-HIDE_AFTER_IDLE = 3.0   # seconds without mouse movement before the cursor is hidden (gamescope-like)
+HIDE_AFTER_IDLE = 3.0      # s without mouse movement before the arrow is hidden (like gamescope)
+CURSOR_NOTIFY_MASK = 1     # XFixesDisplayCursorNotifyMask
 
 
-class _XFixesCursorImage(ctypes.Structure):
+def log(msg):
+    print(time.strftime("%H:%M:%S"), "cursor:", msg, file=sys.stderr, flush=True)
+
+
+class XFixesCursorImage(ctypes.Structure):
     _fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short),
                 ("width", ctypes.c_ushort), ("height", ctypes.c_ushort),
                 ("xhot", ctypes.c_ushort), ("yhot", ctypes.c_ushort),
@@ -23,52 +37,45 @@ class _XFixesCursorImage(ctypes.Structure):
                 ("atom", ctypes.c_ulong), ("name", ctypes.c_char_p)]
 
 
-class _XColor(ctypes.Structure):
+class XColor(ctypes.Structure):
     _fields_ = [("pixel", ctypes.c_ulong), ("red", ctypes.c_ushort), ("green", ctypes.c_ushort),
                 ("blue", ctypes.c_ushort), ("flags", ctypes.c_char), ("pad", ctypes.c_char)]
 
 
-_X = _XF = None
-_ERROR_HANDLER = None
+X = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
+XF = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xfixes") or "libXfixes.so.3")
+vp, ul, ui, i_ = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint, ctypes.c_int
+X.XOpenDisplay.restype = vp; X.XOpenDisplay.argtypes = [ctypes.c_char_p]
+X.XCloseDisplay.argtypes = [vp]
+X.XDefaultRootWindow.restype = ul; X.XDefaultRootWindow.argtypes = [vp]
+X.XConnectionNumber.argtypes = [vp]
+X.XPending.argtypes = [vp]
+X.XNextEvent.argtypes = [vp, vp]
+X.XQueryPointer.restype = i_
+X.XQueryPointer.argtypes = [vp, ul, ctypes.POINTER(ul), ctypes.POINTER(ul), ctypes.POINTER(i_),
+                            ctypes.POINTER(i_), ctypes.POINTER(i_), ctypes.POINTER(i_), ctypes.POINTER(ui)]
+X.XCreatePixmap.restype = ul; X.XCreatePixmap.argtypes = [vp, ul, ui, ui, ui]
+X.XCreatePixmapCursor.restype = ul
+X.XCreatePixmapCursor.argtypes = [vp, ul, ul, ctypes.POINTER(XColor), ctypes.POINTER(XColor), ui, ui]
+X.XFreePixmap.argtypes = [vp, ul]
+X.XDefineCursor.argtypes = [vp, ul, ul]
+X.XUndefineCursor.argtypes = [vp, ul]
+X.XFlush.argtypes = [vp]
+X.XSync.argtypes = [vp, i_]
+X.XFree.argtypes = [vp]
+XF.XFixesGetCursorImage.restype = ctypes.POINTER(XFixesCursorImage)
+XF.XFixesGetCursorImage.argtypes = [vp]
+XF.XFixesSetCursorName.argtypes = [vp, ul, ctypes.c_char_p]
+XF.XFixesSelectCursorInput.argtypes = [vp, ul, ctypes.c_ulong]
+# ignore protocol errors (e.g. a window closed while we touch it); the default handler exits
+_HANDLER = ctypes.CFUNCTYPE(i_, vp, vp)
+_on_error = _HANDLER(lambda d, e: 0)
+X.XSetErrorHandler.argtypes = [_HANDLER]
+X.XSetErrorHandler(_on_error)
 
 
-def _libs():
-    global _X, _XF, _ERROR_HANDLER
-    if _X:
-        return _X, _XF
-    X = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
-    XF = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xfixes") or "libXfixes.so.3")
-    vp, ul, ui, i = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint, ctypes.c_int
-    X.XOpenDisplay.restype = vp; X.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    X.XCloseDisplay.argtypes = [vp]
-    X.XDefaultRootWindow.restype = ul; X.XDefaultRootWindow.argtypes = [vp]
-    X.XQueryPointer.restype = i
-    X.XQueryPointer.argtypes = [vp, ul, ctypes.POINTER(ul), ctypes.POINTER(ul), ctypes.POINTER(i),
-                                ctypes.POINTER(i), ctypes.POINTER(i), ctypes.POINTER(i), ctypes.POINTER(ui)]
-    X.XCreatePixmap.restype = ul; X.XCreatePixmap.argtypes = [vp, ul, ui, ui, ui]
-    X.XCreatePixmapCursor.restype = ul
-    X.XCreatePixmapCursor.argtypes = [vp, ul, ul, ctypes.POINTER(_XColor), ctypes.POINTER(_XColor), ui, ui]
-    X.XFreePixmap.argtypes = [vp, ul]
-    X.XDefineCursor.argtypes = [vp, ul, ul]
-    X.XUndefineCursor.argtypes = [vp, ul]
-    X.XFlush.argtypes = [vp]
-    X.XSync.argtypes = [vp, i]
-    X.XFree.argtypes = [vp]
-    XF.XFixesGetCursorImage.restype = ctypes.POINTER(_XFixesCursorImage)
-    XF.XFixesGetCursorImage.argtypes = [vp]
-    XF.XFixesSetCursorName.argtypes = [vp, ul, ctypes.c_char_p]
-    # Xlib's default error handler exits the process (e.g. a window closed while we touch it)
-    HANDLER = ctypes.CFUNCTYPE(i, vp, vp)
-    _ERROR_HANDLER = HANDLER(lambda d, e: 0)
-    X.XSetErrorHandler.argtypes = [HANDLER]
-    X.XSetErrorHandler(_ERROR_HANDLER)
-    _X, _XF = X, XF
-    return X, XF
-
-
-class _Display:
+class Display:
     def __init__(self, name, xauthority):
-        X, XF = _libs()
         if xauthority:
             os.environ["XAUTHORITY"] = xauthority
         self.name = name
@@ -77,32 +84,45 @@ class _Display:
             raise OSError(f"cannot open X display {name}")
         self.root = X.XDefaultRootWindow(self.dpy)
         pix = X.XCreatePixmap(self.dpy, self.root, 1, 1, 1)
-        black = _XColor()
+        black = XColor()
         self.hidden = X.XCreatePixmapCursor(self.dpy, pix, pix, ctypes.byref(black), ctypes.byref(black), 0, 0)
         X.XFreePixmap(self.dpy, pix)
         XF.XFixesSetCursorName(self.dpy, self.hidden, HIDDEN_NAME)
+        XF.XFixesSelectCursorInput(self.dpy, self.root, CURSOR_NOTIFY_MASK)
+        X.XFlush(self.dpy)
+        self.fd = X.XConnectionNumber(self.dpy)
         self.touched = set()
         self.last_pos = None
+        self.rehides = 0
+        self.seen = {"visible": 0, "ours": 0, "hidden": 0, "offscreen": 0}
+        self.events = 0
+        self.chain = []
+        self.event = ctypes.create_string_buffer(256)
+
+    def drain_events(self):
+        n = 0
+        while X.XPending(self.dpy):
+            X.XNextEvent(self.dpy, self.event)
+            n += 1
+        return n
 
     def pointer(self):
-        """(x, y, deepest window under the pointer) or None if the pointer is on another screen."""
-        X, _ = _libs()
+        """(x, y, [windows from the top-level under the pointer down to the deepest]) or None."""
         r, c = ctypes.c_ulong(), ctypes.c_ulong()
         rx, ry, wx, wy, m = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_uint()
         if not X.XQueryPointer(self.dpy, self.root, r, c, rx, ry, wx, wy, m):
             return None
-        win = self.root
+        chain = []
         for _ in range(16):
             if not c.value:
                 break
-            win = c.value
-            if not X.XQueryPointer(self.dpy, win, r, c, rx, ry, wx, wy, m):
+            chain.append(c.value)
+            if not X.XQueryPointer(self.dpy, c.value, r, c, rx, ry, wx, wy, m):
                 break
-        return rx.value, ry.value, win
+        return rx.value, ry.value, chain
 
     def cursor_state(self):
-        """'ours' (our hidden cursor is showing), 'visible' (the app shows a cursor) or 'hidden'."""
-        X, XF = _libs()
+        """'ours' (our transparent cursor shows), 'visible' (the app shows a cursor) or 'hidden'."""
         img = XF.XFixesGetCursorImage(self.dpy)
         if not img:
             return "visible"
@@ -110,120 +130,140 @@ class _Display:
             im = img.contents
             if im.name and im.name == HIDDEN_NAME:
                 return "ours"
-            n = im.width * im.height
-            for k in range(n):
+            for k in range(im.width * im.height):
                 if im.pixels[k] & 0xFF000000:
                     return "visible"
             return "hidden"
         finally:
             X.XFree(img)
 
-    def hide_on(self, win):
-        X, _ = _libs()
-        X.XDefineCursor(self.dpy, win, self.hidden)
-        self.touched.add(win)
+    def hide_on(self, windows):
+        for w in windows:
+            X.XDefineCursor(self.dpy, w, self.hidden)
+            self.touched.add(w)
         X.XFlush(self.dpy)
 
     def restore(self):
-        X, _ = _libs()
-        for win in self.touched:
-            X.XUndefineCursor(self.dpy, win)
+        for w in self.touched:
+            X.XUndefineCursor(self.dpy, w)
         self.touched.clear()
         X.XSync(self.dpy, 0)
 
-    def close(self):
-        X, _ = _libs()
-        try:
-            self.restore()
-        finally:
-            X.XCloseDisplay(self.dpy)
 
-
-class VirtualCursor(threading.Thread):
-    """Background poller (30 Hz). Attributes read by the driver:
-       visible - draw our cursor now; moving - pointer moved in the last ~0.1 s."""
-
-    def __init__(self, xenvs, state_file):
-        super().__init__(daemon=True)
-        self.xenvs = xenvs
-        self.state_file = state_file
-        self.visible = False
-        self.moving = False
-        self.enabled = True
-        self._stop = threading.Event()
-        self._lock = threading.Lock()
+class Helper:
+    def __init__(self, envs, repair_file):
+        self.repair_file = repair_file
         self.displays = []
+        for e in envs:
+            try:
+                self.displays.append(Display(e["DISPLAY"], e.get("XAUTHORITY", "")))
+            except OSError as err:
+                log(str(err))
+        self.enabled = True
         self.app_visible = True
         self.last_move = 0.0
+        self.sent = None
+        self.next_report = time.monotonic() + 10
+        self.repair()
+        log("hiding gamescope's cursor on " + ", ".join(d.name for d in self.displays))
 
-    def run(self):
-        for env in self.xenvs:
-            try:
-                self.displays.append(_Display(env["DISPLAY"], env.get("XAUTHORITY", "")))
-            except OSError:
-                pass
-        self._repair_from_file()
-        while not self._stop.wait(1 / 30):
-            with self._lock:
-                self._poll()
-        with self._lock:
-            for d in self.displays:
-                d.close()
-            self.displays = []
-            self._save()
+    # remember touched windows so a later start can give their cursors back after a crash
+    def save(self):
+        try:
+            with open(self.repair_file, "w") as f:
+                json.dump({d.name: sorted(d.touched) for d in self.displays if d.touched}, f)
+        except OSError:
+            pass
 
-    def _poll(self):
+    def repair(self):
+        try:
+            data = json.load(open(self.repair_file))
+        except (OSError, ValueError):
+            return
+        for d in self.displays:
+            for w in data.get(d.name, []):
+                X.XUndefineCursor(d.dpy, int(w))
+            X.XSync(d.dpy, 0)
+
+    def step(self):
         now = time.monotonic()
         moved = False
         for d in self.displays:
+            d.events += d.drain_events()
             p = d.pointer()
             if p is None:
+                d.seen["offscreen"] += 1
                 continue
-            x, y, win = p
+            x, y, chain = p
+            d.chain = chain
             if d.last_pos is not None and (x, y) != d.last_pos:
                 moved = True
             d.last_pos = (x, y)
             state = d.cursor_state()
+            d.seen[state] += 1
             if state == "visible":
                 self.app_visible = True
-                if self.enabled:
-                    d.hide_on(win)
-                    self._save()
+                if self.enabled and chain:
+                    if set(chain) <= d.touched:
+                        d.rehides += 1      # the app put its cursor back on a window we hid
+                    d.hide_on(chain)
+                    self.save()
             elif state == "hidden":
                 self.app_visible = False
         if moved:
             self.last_move = now
-        self.moving = now - self.last_move < 0.15
-        self.visible = self.enabled and self.app_visible and now - self.last_move < HIDE_AFTER_IDLE
+        state = (int(self.enabled and self.app_visible and now - self.last_move < HIDE_AFTER_IDLE),
+                 int(now - self.last_move < 0.15))
+        if state != self.sent:
+            print(state[0], state[1], flush=True)
+            self.sent = state
+        if now >= self.next_report:
+            self.next_report = now + 10
+            for d in self.displays:
+                # diagnostics: how often each cursor state was seen in the last 10 s
+                if d.seen["visible"] or d.rehides:
+                    log(f"{d.name}: states {d.seen}, cursor-change events {d.events}, "
+                        f"re-hidden {d.rehides}x, windows under pointer {[hex(w) for w in d.chain]}")
+                d.rehides = d.events = 0
+                d.seen = dict.fromkeys(d.seen, 0)
 
     def set_enabled(self, on):
-        with self._lock:
-            self.enabled = on
-            if not on:
-                for d in self.displays:
-                    d.restore()
-                self._save()
+        self.enabled = on
+        if not on:
+            for d in self.displays:
+                d.restore()
+            self.save()
 
-    def stop(self):
-        self._stop.set()
-        self.join(timeout=2)
+    def run(self):
+        fds = [d.fd for d in self.displays] + [sys.stdin.fileno()]
+        while True:
+            r, _, _ = select.select(fds, [], [], 1 / 30)
+            if sys.stdin.fileno() in r:
+                line = sys.stdin.readline()
+                if not line or line.strip() == "quit":
+                    break
+                self.set_enabled(line.strip() != "off")
+            self.step()
 
-    # crash safety: remember touched windows so the next start can give their cursors back
-    def _save(self):
-        try:
-            data = {d.name: sorted(d.touched) for d in self.displays if d.touched}
-            with open(self.state_file, "w") as f:
-                json.dump(data, f)
-        except OSError:
-            pass
-
-    def _repair_from_file(self):
-        try:
-            data = json.load(open(self.state_file))
-        except (OSError, ValueError):
-            return
-        X, _ = _libs()
+    def close(self):
         for d in self.displays:
-            for win in data.get(d.name, []):
-                X.XUndefineCursor(d.dpy, int(win))
-            X.XSync(d.dpy, 0)
+            d.restore()
+            X.XCloseDisplay(d.dpy)
+        self.displays = []
+        self.save()
+
+
+def main():
+    helper = Helper(json.loads(sys.argv[1]), sys.argv[2])
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    try:
+        helper.run()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        helper.close()     # always give the real cursor back
+        log("cursor given back")
+
+
+if __name__ == "__main__":
+    main()
