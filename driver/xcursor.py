@@ -63,6 +63,9 @@ X.XUndefineCursor.argtypes = [vp, ul]
 X.XFlush.argtypes = [vp]
 X.XSync.argtypes = [vp, i_]
 X.XFree.argtypes = [vp]
+X.XQueryTree.restype = i_
+X.XQueryTree.argtypes = [vp, ul, ctypes.POINTER(ul), ctypes.POINTER(ul),
+                         ctypes.POINTER(ctypes.POINTER(ul)), ctypes.POINTER(ui)]
 XF.XFixesGetCursorImage.restype = ctypes.POINTER(XFixesCursorImage)
 XF.XFixesGetCursorImage.argtypes = [vp]
 XF.XFixesSetCursorName.argtypes = [vp, ul, ctypes.c_char_p]
@@ -94,6 +97,9 @@ class Display:
         self.touched = set()
         self.last_pos = None
         self.rehides = 0
+        self.stubborn = 0          # polls where hiding the windows under the pointer had no effect
+        self.hide_everywhere = False
+        self.next_sweep = 0.0
         self.seen = {"visible": 0, "ours": 0, "hidden": 0, "offscreen": 0}
         self.events = 0
         self.chain = []
@@ -142,6 +148,22 @@ class Display:
             X.XDefineCursor(self.dpy, w, self.hidden)
             self.touched.add(w)
         X.XFlush(self.dpy)
+
+    def all_windows(self):
+        """Every window of this X display (walks the window tree from the root)."""
+        out, stack = [], [self.root]
+        while stack and len(out) < 5000:
+            w = stack.pop()
+            r, p = ctypes.c_ulong(), ctypes.c_ulong()
+            kids, n = ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint()
+            if not X.XQueryTree(self.dpy, w, r, p, ctypes.byref(kids), ctypes.byref(n)):
+                continue
+            for k in range(n.value):
+                out.append(kids[k])
+                stack.append(kids[k])
+            if kids:
+                X.XFree(kids)
+        return out
 
     def restore(self):
         for w in self.touched:
@@ -206,8 +228,21 @@ class Helper:
                 if self.enabled and chain:
                     if set(chain) <= d.touched:
                         d.rehides += 1      # the app put its cursor back on a window we hid
+                        d.stubborn += 1
                     d.hide_on(chain)
+                    if d.stubborn >= 5 and not d.hide_everywhere:
+                        # still visible although the windows under the pointer show our
+                        # cursor: another window decides it, e.g. Wine/Proton grabs the
+                        # pointer with its own (invisible) window. Hide on every window.
+                        d.hide_everywhere = True
+                        log(f"{d.name}: the cursor is controlled by a window that isn't under "
+                            f"the pointer (probably a pointer grab); hiding it on all windows")
+                    if d.hide_everywhere and now >= d.next_sweep:
+                        d.next_sweep = now + 0.5   # new windows appear, so repeat regularly
+                        d.hide_on(d.all_windows())
                     self.save()
+            elif state == "ours":
+                d.stubborn = 0
             elif state == "hidden":
                 self.app_visible = False
         if moved:
