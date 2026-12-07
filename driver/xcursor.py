@@ -99,6 +99,7 @@ class Display:
         self.rehides = 0
         self.stubborn = 0          # polls where hiding the windows under the pointer had no effect
         self.hide_everywhere = False
+        self.visible_since = None    # when the app's cursor started showing despite hiding
         self.next_sweep = 0.0
         self.seen = {"visible": 0, "ours": 0, "hidden": 0, "offscreen": 0}
         self.events = 0
@@ -262,7 +263,10 @@ class Helper:
                         d.rehides += 1      # the app put its cursor back on a window we hid
                         d.stubborn += 1
                     d.hide_on(chain)
-                    if d.stubborn >= 5 and not d.hide_everywhere:
+                    if d.visible_since is None:
+                        d.visible_since = now
+                    stuck = d.stubborn >= 5 or now - d.visible_since > 0.7
+                    if stuck and not d.hide_everywhere:
                         # still visible although the windows under the pointer show our
                         # cursor: another window decides it, e.g. Wine/Proton grabs the
                         # pointer with its own (invisible) window. Hide on every window.
@@ -277,6 +281,8 @@ class Helper:
                     self.save()
             elif state == "ours":
                 d.stubborn = 0
+            if state != "visible":
+                d.visible_since = None
             elif state == "hidden":
                 # only believe the app really hid its cursor if it stays hidden for a moment
                 # (brief transparent in-between states would make our arrow flicker)
