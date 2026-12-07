@@ -18,7 +18,7 @@ stdin lines: "on" / "off" (hide or give the cursor back), "quit" or EOF.
 stdout lines: "<visible 0/1> <moving 0/1>" whenever either changes.
 stderr: log lines (they end up in the driver's journal).
 """
-import ctypes, ctypes.util, json, os, select, signal, sys, time
+import base64, ctypes, ctypes.util, json, math, os, select, signal, sys, time
 
 HIDDEN_NAME = b"glarsses-hidden"
 HIDE_AFTER_IDLE = 3.0      # s without mouse movement before the arrow is hidden (like gamescope)
@@ -128,18 +128,22 @@ class Display:
         return rx.value, ry.value, chain
 
     def cursor_state(self):
-        """'ours' (our transparent cursor shows), 'visible' (the app shows a cursor) or 'hidden'."""
+        """('ours' | 'visible' | 'hidden', picture). 'ours' = our transparent cursor shows,
+        'visible' = the app shows a cursor (picture = (serial, w, h, xhot, yhot, pixels) with
+        premultiplied ARGB pixels), 'hidden' = the app's cursor is fully transparent."""
         img = XF.XFixesGetCursorImage(self.dpy)
         if not img:
-            return "visible"
+            return "visible", None
         try:
             im = img.contents
             if im.name and im.name == HIDDEN_NAME:
-                return "ours"
-            for k in range(im.width * im.height):
+                return "ours", None
+            n = im.width * im.height
+            for k in range(n):
                 if im.pixels[k] & 0xFF000000:
-                    return "visible"
-            return "hidden"
+                    pixels = [im.pixels[j] & 0xFFFFFFFF for j in range(n)]
+                    return "visible", (im.cursor_serial, im.width, im.height, im.xhot, im.yhot, pixels)
+            return "hidden", None
         finally:
             X.XFree(img)
 
@@ -172,6 +176,29 @@ class Display:
         X.XSync(self.dpy, 0)
 
 
+PICTURE = 32  # the effect holds up to 32x32 pixels
+
+
+def encode_picture(w, h, xhot, yhot, pixels):
+    """'img <w> <h> <xhot> <yhot> <pixel size> <base64 RGBA8, 32x32 grid>' for the driver.
+    Cursors larger than 32 px are box-filtered down by a whole factor (pixel size)."""
+    f = max(1, math.ceil(max(w, h) / PICTURE))
+    nw, nh = math.ceil(w / f), math.ceil(h / f)
+    out = bytearray(PICTURE * PICTURE * 4)
+    for y in range(nh):
+        for x in range(nw):
+            a = r = g = b = cnt = 0
+            for yy in range(y * f, min(h, (y + 1) * f)):
+                row = yy * w
+                for xx in range(x * f, min(w, (x + 1) * f)):
+                    v = pixels[row + xx]
+                    a += v >> 24; r += (v >> 16) & 255; g += (v >> 8) & 255; b += v & 255; cnt += 1
+            o = (y * PICTURE + x) * 4
+            out[o:o + 4] = bytes((r // cnt, g // cnt, b // cnt, a // cnt))   # premultiplied RGBA
+    return (f"img {nw} {nh} {xhot / f:.3f} {yhot / f:.3f} {f} "
+            + base64.b64encode(bytes(out)).decode())
+
+
 class Helper:
     def __init__(self, envs, repair_file):
         self.repair_file = repair_file
@@ -184,6 +211,7 @@ class Helper:
         self.enabled = True
         self.app_visible = True
         self.hidden_since = None
+        self.picture_serial = None
         self.last_move = 0.0
         self.sent = None
         self.next_report = time.monotonic() + 10
@@ -222,8 +250,11 @@ class Helper:
             if d.last_pos is not None and (x, y) != d.last_pos:
                 moved = True
             d.last_pos = (x, y)
-            state = d.cursor_state()
+            state, picture = d.cursor_state()
             d.seen[state] += 1
+            if picture is not None and picture[0] != self.picture_serial:
+                self.picture_serial = picture[0]
+                print(encode_picture(*picture[1:]), flush=True)
             if state == "visible":
                 self.app_visible = True
                 if self.enabled and chain:

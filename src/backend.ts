@@ -150,6 +150,7 @@ export interface IndepConfig {
   allow_tilt: boolean;
   virtual_cursor: boolean;
   cursor_size: number;
+  game_cursor: boolean;
 }
 
 export type ButtonRecenter = "off" | "brightness_up" | "brightness_down" | "brightness_any" | "top";

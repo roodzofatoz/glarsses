@@ -285,6 +285,16 @@ export function IndependentSections() {
           </PanelSectionRow>
           {cfg.virtual_cursor && (
             <PanelSectionRow>
+              <ToggleField
+                label="Use the game's cursor"
+                description="Show the game's own cursor design (e.g. custom cursors). Off: a plain arrow."
+                checked={cfg.game_cursor}
+                onChange={(v) => update({ game_cursor: v }, true)}
+              />
+            </PanelSectionRow>
+          )}
+          {cfg.virtual_cursor && (
+            <PanelSectionRow>
               <SliderField
                 label="Cursor size"
                 value={cfg.cursor_size}

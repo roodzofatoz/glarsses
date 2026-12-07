@@ -154,6 +154,7 @@ INDEP_DEFAULTS = {
     "allow_tilt": True,
     "virtual_cursor": True,
     "cursor_size": 1.0,
+    "game_cursor": True,
 }
 INDEP_BUTTON_CHOICES = ("off", "brightness_up", "brightness_down", "brightness_any", "top")
 INDEP_UNIT_TEXT = """[Unit]

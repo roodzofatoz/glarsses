@@ -51,6 +51,7 @@ DEFAULTS = {
     "allow_tilt": True,          # False: ignore head tilt so the screen stays straight to the eyes
     "virtual_cursor": True,      # draw the mouse cursor on the virtual screen (and hide gamescope's)
     "cursor_size": 1.0,
+    "game_cursor": True,         # draw the game's own cursor picture (else a plain arrow)
 }
 
 GLOW_MAX = (1.0, 1.0)            # (intensity, size) at the start of the intro animation
@@ -183,6 +184,8 @@ class CursorHelper:
         self.buf = b""
         self.visible = False
         self.moving = False
+        self.picture = None        # last captured cursor picture of the game
+        self.picture_new = False
 
     def alive(self):
         return self.proc.poll() is None
@@ -195,10 +198,19 @@ class CursorHelper:
         if data:
             self.buf += data
             *lines, self.buf = self.buf.split(b"\n")
-            if lines:
-                parts = lines[-1].split()
+            for line in lines:
+                parts = line.split()
                 if len(parts) == 2:
                     self.visible, self.moving = parts[0] == b"1", parts[1] == b"1"
+                elif len(parts) == 7 and parts[0] == b"img":
+                    # the game's own cursor picture: w h xhot yhot pixel-size base64-RGBA
+                    import base64
+                    try:
+                        self.picture = (float(parts[1]), float(parts[2]), float(parts[3]),
+                                        float(parts[4]), float(parts[5]), base64.b64decode(parts[6]))
+                        self.picture_new = True
+                    except ValueError:
+                        pass
         if not self.alive():
             self.visible = self.moving = False
 
@@ -364,6 +376,7 @@ class Driver:
         self.state["mode"] = cfg["mode"]
         if cfg["mode"] != old_mode:
             self.anchor = None  # recenter on mode change
+        self.last_cursor_sent = None   # resend cursor settings/picture
         self.push_static_uniforms()
         return True
 
@@ -516,6 +529,19 @@ class Driver:
             self.last_cursor_sent = None
             log("virtual cursor off")
 
+    def send_cursor_picture(self, picture):
+        """Send the game's cursor picture to the effect: 32x32 RGBA8 bytes packed 3 per float
+        into 86 float4x4 values (gamescope only passes up to 16 floats per value)."""
+        w, h, xhot, yhot, size, data = picture
+        data = data.ljust(4096, b"\0")
+        floats = [float(data[i] | (data[i + 1] << 8) | (data[i + 2] << 16)) if i + 2 < len(data)
+                  else float(data[i]) for i in range(0, 4096, 3)]
+        floats += [0.0] * (86 * 16 - len(floats))
+        for k in range(86):
+            self.rs.set_floats(f"xri_ci{k}", floats[k * 16:(k + 1) * 16])
+        self.rs.set_floats("xri_cimg", [w, h, xhot, yhot])
+        self.rs.set_floats("xri_cimg2", [size, 1.0])
+
     def send_cursor(self):
         """Tell the effect whether to draw the cursor; while the mouse moves, ask for a redraw
         every frame so the arrow follows smoothly."""
@@ -525,6 +551,13 @@ class Driver:
         if c is not None:
             c.poll()
         value = (1.0 if c is not None and c.visible else 0.0, float(self.config["cursor_size"]))
+        if c is not None and c.picture is not None and (c.picture_new or self.last_cursor_sent is None):
+            # new picture, or the effect was (re)loaded and lost it
+            c.picture_new = False
+            if self.config["game_cursor"]:
+                self.send_cursor_picture(c.picture)
+            else:
+                self.rs.set_floats("xri_cimg2", [1.0, 0.0])
         if value != self.last_cursor_sent or (c is not None and c.moving):
             self.rs.set_floats("xri_cursor", list(value))
             self.last_cursor_sent = value
