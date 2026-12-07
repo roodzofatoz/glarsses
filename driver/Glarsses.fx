@@ -22,6 +22,51 @@ uniform float2 xri_screen < source = "xri_screen"; defaultValue = float2(1.0, 0.
 uniform float2 xri_output < source = "xri_output"; defaultValue = float2(1.7778, 0.0); >;
 // 1 = draw an outline around the virtual screen (setup / debugging)
 uniform float xri_debug < source = "xri_debug"; defaultValue = 0.0; >;
+// mouse cursor drawn on the virtual screen (gamescope's own cursor is drawn at the unmoved
+// full-screen position, so it doesn't line up with the virtual screen):
+// mousepoint = cursor hotspot in the game window's pixels (the same coordinates clicks use)
+uniform int2 xri_mouse < source = "mousepoint"; >;
+// x = draw it (1/0), y = size multiplier
+uniform float2 xri_cursor < source = "xri_cursor"; defaultValue = float2(0.0, 1.0); >;
+
+// Classic arrow pointer, hotspot at (0, 0), in pixels of a 720-line screen.
+static const float2 XRI_ARROW[7] = {
+    float2(0.0, 0.0), float2(0.0, 17.0), float2(4.2, 13.2), float2(7.2, 20.0),
+    float2(9.9, 18.9), float2(7.0, 12.2), float2(12.2, 12.2)
+};
+
+float SegDist(float2 p, float2 a, float2 b)
+{
+    float2 ab = b - a;
+    float t = saturate(dot(p - a, ab) / dot(ab, ab));
+    return length(p - a - ab * t);
+}
+
+// Blend the arrow cursor over colour col at screen coordinate suv.
+float3 DrawCursor(float3 col, float2 suv)
+{
+    if (xri_cursor.x < 0.5)
+        return col;
+    float2 buf = float2(BUFFER_WIDTH, BUFFER_HEIGHT);
+    float scale = BUFFER_HEIGHT / 720.0 * max(xri_cursor.y, 0.25);
+    float2 p = (suv * buf - (float2(xri_mouse) + 0.5)) / scale;   // in arrow units
+    if (p.x < -3.0 || p.y < -3.0 || p.x > 16.0 || p.y > 24.0)
+        return col;
+    bool inside = false;
+    float d = 1e9;
+    [unroll] for (int i = 0, j = 6; i < 7; j = i, i++)
+    {
+        float2 a = XRI_ARROW[i], b = XRI_ARROW[j];
+        if ((a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x)
+            inside = !inside;
+        d = min(d, SegDist(p, a, b));
+    }
+    float aa = 0.75 / scale + 0.35;                                   // ~1 screen pixel of smoothing
+    float outline = 1.0 - smoothstep(1.1, 1.1 + aa, d);              // black border, ~1.1 units
+    float fill = inside ? smoothstep(0.0, aa, d - 1.1 + aa) : 0.0;   // white inside the border
+    col = lerp(col, float3(0.0, 0.0, 0.0), max(outline, inside ? 1.0 : 0.0) * 0.95);
+    return lerp(col, float3(1.0, 1.0, 1.0), fill);
+}
 // ambient light around the screen: x = intensity (0 = off), y = size (in screen heights)
 uniform float2 xri_ambient < source = "xri_ambient"; defaultValue = float2(0.0, 0.35); >;
 // intro animation, timed by gamescope's own clock so it is smooth on every frame:
@@ -160,7 +205,7 @@ float4 PS_Glarsses(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     }
     if (xri_debug > 0.5 && (any(suv < 0.004) || any(suv > 0.996)))
         return float4(1.0, 1.0, 0.0, 1.0);
-    return tex2D(XRI_BackBuffer, suv);
+    return float4(DrawCursor(tex2D(XRI_BackBuffer, suv).rgb, suv), 1.0);
 }
 
 technique Glarsses

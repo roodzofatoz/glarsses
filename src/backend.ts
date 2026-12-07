@@ -148,6 +148,8 @@ export interface IndepConfig {
   button_recenter: ButtonRecenter;
   glow_intro: boolean;
   allow_tilt: boolean;
+  virtual_cursor: boolean;
+  cursor_size: number;
 }
 
 export type ButtonRecenter = "off" | "brightness_up" | "brightness_down" | "brightness_any" | "top";

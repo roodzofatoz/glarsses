@@ -15,6 +15,10 @@ import hashlib, json, math, os, re, shutil, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fusion, imu, wl_reshade  # noqa: E402
+try:
+    import xcursor  # noqa: E402
+except OSError:      # no X libraries: virtual cursor unavailable
+    xcursor = None
 
 # GLARSSES_CONFIG_DIR lets tests use their own settings without touching the real ones
 CONFIG_DIR = os.environ.get("GLARSSES_CONFIG_DIR") or os.path.expanduser("~/.config/glarsses")
@@ -23,6 +27,7 @@ CONTROL_PATH = os.path.join(CONFIG_DIR, "control.json")
 AXES_PATH = os.path.join(CONFIG_DIR, "axes.json")
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 STATE_PATH = os.path.join(CONFIG_DIR, "state.json") if os.environ.get("GLARSSES_CONFIG_DIR") else os.path.join(RUNTIME, "glarsses-state.json")
+CURSOR_STATE = os.path.join(RUNTIME, "glarsses-cursor.json")
 SHADERS = os.path.expanduser("~/.local/share/gamescope/reshade/Shaders")
 EFFECT = "Glarsses.fx"
 
@@ -48,6 +53,8 @@ DEFAULTS = {
     "glow_intro": True,          # flash the glow to full when the glARsses screen appears, then settle
     "glow_intro_ms": 500,        # length of that animation
     "allow_tilt": True,          # False: ignore head tilt so the screen stays straight to the eyes
+    "virtual_cursor": True,      # draw the mouse cursor on the virtual screen (and hide gamescope's)
+    "cursor_size": 1.0,
 }
 
 GLOW_MAX = (1.0, 1.0)            # (intensity, size) at the start of the intro animation
@@ -102,6 +109,27 @@ def gamescope_x_env(socket_path):
         if env.get("GAMESCOPE_WAYLAND_DISPLAY") == want and env.get("DISPLAY"):
             return {"DISPLAY": env["DISPLAY"], "XAUTHORITY": env.get("XAUTHORITY", "")}
     return None
+
+
+def gamescope_x_envs(socket_path):
+    """Every distinct X display (DISPLAY/XAUTHORITY) used inside the gamescope session.
+    Gaming Mode can run Steam and games on separate Xwayland servers."""
+    want = os.path.basename(socket_path or "")
+    me = os.getuid()
+    found = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != me:
+                continue
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                env = dict(kv.split("=", 1) for kv in f.read().decode(errors="replace").split("\0") if "=" in kv)
+        except OSError:
+            continue
+        if env.get("GAMESCOPE_WAYLAND_DISPLAY") == want and env.get("DISPLAY"):
+            found.setdefault(env["DISPLAY"], {"DISPLAY": env["DISPLAY"], "XAUTHORITY": env.get("XAUTHORITY", "")})
+    return list(found.values())
 
 
 def active_effect(xenv):
@@ -246,6 +274,9 @@ class Driver:
         self.last_button_recenter = 0.0
         self.intro_disarm_at = None
         self.intro_anim_end = 0.0
+        self.cursor = None
+        self.last_cursor_sent = None
+        self.stop_requested = False
         self.effect_slot = 0
         self.effect_names = (EFFECT, EFFECT)
         self.install_shader()
@@ -414,7 +445,54 @@ class Driver:
         self.state["gamescope"] = True
         return True
 
+    # ------------------------------------------------------ virtual cursor
+    def update_cursor_thread(self):
+        """Run the cursor helper while the effect is on and the option is enabled."""
+        want = bool(xcursor) and self.effect_on and self.rs is not None and self.config["virtual_cursor"]
+        if want and self.cursor is None:
+            envs = gamescope_x_envs(self.rs.path)
+            if envs:
+                self.cursor = xcursor.VirtualCursor(envs, CURSOR_STATE)
+                self.cursor.start()
+                log(f"virtual cursor on ({', '.join(e['DISPLAY'] for e in envs)})")
+        elif not want and self.cursor is not None:
+            self.stop_cursor()
+
+    def stop_cursor(self):
+        if self.cursor is not None:
+            self.cursor.stop()          # gives the real cursor back
+            self.cursor = None
+            self.last_cursor_sent = None
+            log("virtual cursor off")
+
+    def send_cursor(self):
+        """Tell the effect whether to draw the cursor; while the mouse moves, ask for a redraw
+        every frame so the arrow follows smoothly."""
+        if not self.rs or not self.effect_on:
+            return
+        c = self.cursor
+        value = (1.0 if c is not None and c.visible else 0.0, float(self.config["cursor_size"]))
+        if value != self.last_cursor_sent or (c is not None and c.moving):
+            self.rs.set_floats("xri_cursor", list(value))
+            self.last_cursor_sent = value
+
+    def shutdown(self):
+        """Leave gamescope as we found it: real cursor back, effect off."""
+        self.stop_cursor()
+        if self.rs:
+            try:
+                self.rs.set_floats("xri_cursor", [0.0, 1.0])
+                self.rs.set_floats("xri_screen", [1.0, 0.0])
+                self.rs.disable()
+                self.rs.pump()
+            except (OSError, RuntimeError):
+                pass
+        self.effect_on = False
+        self.drop_gamescope()
+        log("glARsses driver stopped")
+
     def drop_gamescope(self):
+        self.stop_cursor()
         if self.rs:
             try:
                 self.rs.close()
@@ -443,11 +521,13 @@ class Driver:
                 self.rs.enable()
                 self.effect_on = True
                 self.last_sent = None
+                self.last_cursor_sent = None
                 intro_s = self.config["glow_intro_ms"] / 1000.0
                 self.intro_anim_end = time.monotonic() + intro_s + 0.2
                 self.intro_disarm_at = time.monotonic() + intro_s + 1.0 if self.config["glow_intro"] else None
                 self.push_static_uniforms()
             else:
+                self.stop_cursor()
                 self.rs.set_floats("xri_screen", [1.0, 0.0])
                 self.rs.disable()
                 self.effect_on = False
@@ -597,7 +677,7 @@ class Driver:
         next_housekeeping = 0.0
         next_effect_check = 0.0
         last_frame_time = time.monotonic()
-        while True:
+        while not self.stop_requested:
             now = time.monotonic()
             if now >= next_housekeeping:
                 next_housekeeping = now + 0.25
@@ -622,6 +702,7 @@ class Driver:
                 self.set_effect_enabled(True)
                 if not self.rs:
                     continue  # gamescope went away while enabling; retry on next housekeeping
+                self.update_cursor_thread()
                 if now >= next_effect_check:
                     # gamescope uses whatever GAMESCOPE_RESHADE_EFFECT says. Turning the effect on
                     # while a session is still starting, or Steam resetting it, can silently drop
@@ -664,6 +745,7 @@ class Driver:
                     p = self.predicted(head)
                     self.update_anchor(p, dt)
                     self.send_pose(p)
+                    self.send_cursor()
                     if self.intro_disarm_at is not None and now < self.intro_anim_end:
                         # gamescope only redraws when something changes; ask for a redraw every
                         # frame while the intro plays so it animates even on a static screen
@@ -680,7 +762,16 @@ class Driver:
 
 
 if __name__ == "__main__":
+    import signal
+    driver = Driver()
+
+    def _stop(*_):
+        driver.stop_requested = True   # finish the current step, then shut down cleanly
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
     try:
-        Driver().run()
-    except KeyboardInterrupt:
+        driver.run()
+    except (KeyboardInterrupt, SystemExit):
         pass
+    finally:
+        driver.shutdown()       # give the real cursor back and switch the effect off

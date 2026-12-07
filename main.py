@@ -131,7 +131,7 @@ INDEP_UNIT = os.path.join(decky.DECKY_USER_HOME, ".config", "systemd", "user", I
 INDEP_CONFIG_DIR = os.path.join(decky.DECKY_USER_HOME, ".config", "glarsses")
 INDEP_CONFIG = os.path.join(INDEP_CONFIG_DIR, "config.json")
 INDEP_CONTROL = os.path.join(INDEP_CONFIG_DIR, "control.json")
-INDEP_FILES = ["glarsses_driver.py", "imu.py", "fusion.py", "wl_reshade.py", "Glarsses.fx"]
+INDEP_FILES = ["glarsses_driver.py", "imu.py", "fusion.py", "wl_reshade.py", "xcursor.py", "Glarsses.fx"]
 INDEP_MODES = ("off", "anchored", "follow", "head_locked")
 INDEP_DEFAULTS = {
     "mode": "anchored",
@@ -152,6 +152,8 @@ INDEP_DEFAULTS = {
     "button_recenter": "off",
     "glow_intro": True,
     "allow_tilt": True,
+    "virtual_cursor": True,
+    "cursor_size": 1.0,
 }
 INDEP_BUTTON_CHOICES = ("off", "brightness_up", "brightness_down", "brightness_any", "top")
 INDEP_UNIT_TEXT = """[Unit]

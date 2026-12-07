@@ -7,6 +7,7 @@ A [Decky Loader](https://decky.xyz) plugin for Steam Deck that turns AR glasses 
 - **Head-locked:** the screen moves rigidly with your head.
 - Display **size** and **distance**, **curved** screen, **tilt correction**, and an option to ignore head tilt.
 - **Ambient light:** an optional glow around the screen, coloured by the picture (Ambilight-style).
+- **Virtual cursor:** the mouse cursor is drawn on the virtual screen, exactly where clicks land.
 - **Recenter**, which also re-measures the gyro offset to stop drift. It can also be triggered by a button on the glasses (optional).
 - **Presets** and automatic **per-game profiles**.
 - Optional support for the XR Gaming plugin's driver, if you have it installed.

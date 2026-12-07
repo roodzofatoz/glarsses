@@ -276,6 +276,27 @@ export function IndependentSections() {
             </>
           )}
           <PanelSectionRow>
+            <ToggleField
+              label="Virtual cursor"
+              description="Draw the mouse cursor on the virtual screen, exactly where clicks land (hides the misaligned normal cursor)."
+              checked={cfg.virtual_cursor}
+              onChange={(v) => update({ virtual_cursor: v }, true)}
+            />
+          </PanelSectionRow>
+          {cfg.virtual_cursor && (
+            <PanelSectionRow>
+              <SliderField
+                label="Cursor size"
+                value={cfg.cursor_size}
+                min={0.5}
+                max={3}
+                step={0.1}
+                showValue
+                onChange={(v) => update({ cursor_size: v })}
+              />
+            </PanelSectionRow>
+          )}
+          <PanelSectionRow>
             <ToggleField label="Show advanced options" checked={showAdvanced} onChange={setShowAdvanced} />
           </PanelSectionRow>
           {showAdvanced && (
